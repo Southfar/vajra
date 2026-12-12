@@ -1,0 +1,59 @@
+name: Vajra source build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vajra-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unpinned:
+    name: Compile and link source (no retail executable)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      WINEARCH: win32
+      WINEDEBUG: -all
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Wine and compiler prerequisites
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine wine32:i386 p7zip-full cabextract clang xvfb xauth
+          python -m pip install uv
+          uv sync --locked
+      - name: Set up verified VC6 SP3 toolchain and compile
+        shell: bash
+        run: |
+          set -o pipefail
+          test ! -e orig/gamemd.exe
+          xvfb-run -a bash -e -o pipefail -c '
+            bash tools/setup_toolchain.sh
+            uv run --locked tools/exelink/build.py --jobs 2
+            uv run --locked tools/exelink/link_diag.py --strict
+          ' 2>&1 | tee vajra-build.log
+      - name: Verify fresh source-linked PE
+        run: |
+          test -s build/exelink/link_strict/strict.exe
+          uv run --locked python -c "import pefile; p=pefile.PE('build/exelink/link_strict/strict.exe'); assert p.FILE_HEADER.Machine == 0x14c; assert p.OPTIONAL_HEADER.Magic == 0x10b"
+      - name: Retain build report and source-only diagnostic executable
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vajra-unpinned-${{ github.sha }}
+          path: |
+            vajra-build.log
+            build/exelink/link_strict/report.json
+            build/exelink/link_strict/strict.exe
+          if-no-files-found: warn
+          retention-days: 7
